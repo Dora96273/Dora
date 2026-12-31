@@ -1,6 +1,6 @@
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type",
 };
 
@@ -70,10 +70,7 @@ async function listDirectory(env, repoPath) {
 
   for (const item of items) {
     if (item.type === "dir") {
-      folders.push({
-        name: item.name,
-        path: item.path,
-      });
+      folders.push({ name: item.name, path: item.path, coverUrl: null, previewUrls: [] });
     } else if (item.type === "file" && /\.(png|jpe?g|gif|webp|avif|svg)$/i.test(item.name)) {
       const urls = buildCdnUrls(env, item.path);
       images.push({
@@ -87,6 +84,26 @@ async function listDirectory(env, repoPath) {
     }
   }
 
+  // Populate lightweight album thumbnails (up to 4 images per folder)
+  await Promise.all(
+    folders.map(async (folder) => {
+      try {
+        const subUrl = `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}/contents/${folder.path}?ref=${env.GITHUB_BRANCH}`;
+        const subRes = await fetch(subUrl, { headers: ghHeaders(env) });
+        if (!subRes.ok) return;
+        const subItems = await subRes.json();
+        if (!Array.isArray(subItems)) return;
+        const thumbs = subItems
+          .filter((f) => f.type === "file" && /\.(png|jpe?g|gif|webp|avif|svg)$/i.test(f.name))
+          .slice(-4)
+          .reverse()
+          .map((f) => buildCdnUrls(env, f.path).jsdelivr);
+        folder.previewUrls = thumbs;
+        folder.coverUrl = thumbs[0] || null;
+      } catch {}
+    })
+  );
+
   return { exists: true, folders, images };
 }
 
@@ -94,123 +111,93 @@ async function putFile(env, repoPath, base64Content, commitMessage) {
   const url = `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}/contents/${repoPath}`;
   const res = await fetch(url, {
     method: "PUT",
-    headers: {
-      ...ghHeaders(env),
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      message: commitMessage,
-      content: base64Content,
-      branch: env.GITHUB_BRANCH,
-    }),
+    headers: { ...ghHeaders(env), "Content-Type": "application/json" },
+    body: JSON.stringify({ message: commitMessage, content: base64Content, branch: env.GITHUB_BRANCH }),
   });
+  if (!res.ok) throw new Error(`GitHub write failed (${res.status}): ${await res.text()}`);
+  return res.json();
+}
 
-  if (!res.ok) {
-    const err = await res.text();
-    throw new Error(`GitHub upload failed (${res.status}): ${err}`);
-  }
+async function deleteFile(env, repoPath, sha, commitMessage) {
+  const url = `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}/contents/${repoPath}`;
+  const res = await fetch(url, {
+    method: "DELETE",
+    headers: { ...ghHeaders(env), "Content-Type": "application/json" },
+    body: JSON.stringify({ message: commitMessage, sha, branch: env.GITHUB_BRANCH }),
+  });
+  if (!res.ok) throw new Error(`GitHub delete failed (${res.status}): ${await res.text()}`);
   return res.json();
 }
 
 export default {
   async fetch(request, env) {
-    if (request.method === "OPTIONS") {
-      return new Response(null, { headers: CORS_HEADERS });
-    }
+    if (request.method === "OPTIONS") return new Response(null, { headers: CORS_HEADERS });
 
     const url = new URL(request.url);
     const baseDir = sanitizeSegment(env.BASE_UPLOAD_DIR || "image-vault");
 
     try {
-      // GET /api/list?creator=Dora&id=LEGOOW&folder=banners
       if (url.pathname === "/api/list" && request.method === "GET") {
         const creator = sanitizeSegment(url.searchParams.get("creator"));
         const id = sanitizeSegment(url.searchParams.get("id")).toUpperCase();
         const subFolder = sanitizePath(url.searchParams.get("folder") || "");
-
         if (!creator || id.length !== 6) {
           return json({ error: "Valid creator name and 6-character Joyland ID are required." }, 400);
         }
-
         const rootPath = `${baseDir}/${creator}_${id}`;
         const targetPath = subFolder ? `${rootPath}/${subFolder}` : rootPath;
-
         const data = await listDirectory(env, targetPath);
-        return json({
-          root: rootPath,
-          currentFolder: subFolder,
-          ...data,
-        });
+        return json({ root: rootPath, currentFolder: subFolder, ...data });
       }
 
-      // POST /api/folder
       if (url.pathname === "/api/folder" && request.method === "POST") {
         const body = await request.json();
         const creator = sanitizeSegment(body.creator);
         const id = sanitizeSegment(body.id).toUpperCase();
         const parentFolder = sanitizePath(body.parentFolder || "");
         const newFolder = sanitizeSegment(body.folderName);
-
         if (!creator || id.length !== 6 || !newFolder) {
-          return json({ error: "Creator, 6-char ID, and folder name are required." }, 400);
+          return json({ error: "Creator, 6-char ID, and album name are required." }, 400);
         }
-
-        const folderPath = [baseDir, `${creator}_${id}`, parentFolder, newFolder]
-          .filter(Boolean)
-          .join("/");
-
+        const folderPath = [baseDir, `${creator}_${id}`, parentFolder, newFolder].filter(Boolean).join("/");
         const gitkeepPath = `${folderPath}/.gitkeep`;
         const checkUrl = `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}/contents/${gitkeepPath}?ref=${env.GITHUB_BRANCH}`;
         const existsRes = await fetch(checkUrl, { headers: ghHeaders(env) });
-
         if (!existsRes.ok) {
-          await putFile(
-            env,
-            gitkeepPath,
-            btoa(""),
-            `[DoraTools] Create folder ${folderPath}`
-          );
+          await putFile(env, gitkeepPath, btoa(""), `[DoraTools] Create album ${folderPath}`);
         }
-
         return json({
           success: true,
           folder: {
             name: newFolder,
             relativePath: [parentFolder, newFolder].filter(Boolean).join("/"),
             path: folderPath,
+            coverUrl: null,
+            previewUrls: [],
           },
         });
       }
 
-      // POST /api/upload
       if (url.pathname === "/api/upload" && request.method === "POST") {
         const body = await request.json();
         const creator = sanitizeSegment(body.creator);
         const id = sanitizeSegment(body.id).toUpperCase();
         const subFolder = sanitizePath(body.folder || "");
+        // Root uploads are explicitly blocked
+        if (!subFolder) {
+          return json({ error: "Uploads must be saved inside an album folder, not root." }, 400);
+        }
         const fileNameRaw = (body.fileName || "image.png").replace(/[^a-zA-Z0-9._-]/g, "_");
         const base64Content = (body.content || "").replace(/^data:image\/[a-zA-Z+]+;base64,/, "");
-
         if (!creator || id.length !== 6 || !base64Content) {
           return json({ error: "Creator, 6-char ID, and image content are required." }, 400);
         }
-
         const dotIdx = fileNameRaw.lastIndexOf(".");
         const baseName = dotIdx > 0 ? fileNameRaw.slice(0, dotIdx) : fileNameRaw;
         const ext = dotIdx > 0 ? fileNameRaw.slice(dotIdx).toLowerCase() : ".png";
         const uniqueName = `${baseName}_${Date.now().toString(36)}${ext}`;
-
-        const repoPath = [baseDir, `${creator}_${id}`, subFolder, uniqueName]
-          .filter(Boolean)
-          .join("/");
-
-        const result = await putFile(
-          env,
-          repoPath,
-          base64Content,
-          `[DoraTools] Upload ${uniqueName} by ${creator} (${id})`
-        );
-
+        const repoPath = `${baseDir}/${creator}_${id}/${subFolder}/${uniqueName}`;
+        const result = await putFile(env, repoPath, base64Content, `[DoraTools] Upload ${uniqueName}`);
         const urls = buildCdnUrls(env, repoPath);
 
         return json({
@@ -224,6 +211,17 @@ export default {
             rawUrl: urls.raw,
           },
         });
+      }
+
+      if (url.pathname === "/api/delete" && request.method === "POST") {
+        const body = await request.json();
+        const repoPath = sanitizePath(body.path || "");
+        const sha = (body.sha || "").trim();
+        if (!repoPath || !sha) {
+          return json({ error: "File path and sha are required to delete." }, 400);
+        }
+        await deleteFile(env, repoPath, sha, `[DoraTools] Delete ${repoPath}`);
+        return json({ success: true });
       }
 
       return json({ error: "Not found" }, 404);
