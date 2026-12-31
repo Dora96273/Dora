@@ -21,12 +21,14 @@ function sanitizeSegment(str) {
     .replace(/^-|-$/g, "");
 }
 
-function sanitizePath(subPath) {
-  if (!subPath) return "";
-  return subPath
+// Preserves dots in filenames (e.g. .jpg, .png, .gitkeep) while blocking path traversal
+function sanitizeRepoFilePath(fullPath) {
+  if (!fullPath) return "";
+  return fullPath
     .split("/")
-    .map(sanitizeSegment)
-    .filter(Boolean)
+    .map((seg) => seg.trim())
+    .filter((seg) => seg && seg !== "." && seg !== "..")
+    .map((seg) => seg.replace(/[^a-zA-Z0-9._-]/g, "_"))
     .join("/");
 }
 
@@ -53,7 +55,7 @@ async function listDirectory(env, repoPath) {
   const res = await fetch(url, { headers: ghHeaders(env) });
 
   if (res.status === 404) {
-    return { exists: false, folders: [], images: [] };
+    return { exists: false, folders: [], images: [], allFiles: [] };
   }
   if (!res.ok) {
     const err = await res.text();
@@ -62,29 +64,33 @@ async function listDirectory(env, repoPath) {
 
   const items = await res.json();
   if (!Array.isArray(items)) {
-    return { exists: true, folders: [], images: [] };
+    return { exists: true, folders: [], images: [], allFiles: [] };
   }
 
   const folders = [];
   const images = [];
+  const allFiles = [];
 
   for (const item of items) {
     if (item.type === "dir") {
       folders.push({ name: item.name, path: item.path, coverUrl: null, previewUrls: [] });
-    } else if (item.type === "file" && /\.(png|jpe?g|gif|webp|avif|svg)$/i.test(item.name)) {
-      const urls = buildCdnUrls(env, item.path);
-      images.push({
-        name: item.name,
-        path: item.path,
-        size: item.size,
-        sha: item.sha,
-        url: urls.jsdelivr,
-        rawUrl: urls.raw,
-      });
+    } else if (item.type === "file") {
+      allFiles.push({ name: item.name, path: item.path, sha: item.sha });
+      if (/\.(png|jpe?g|gif|webp|avif|svg)$/i.test(item.name)) {
+        const urls = buildCdnUrls(env, item.path);
+        images.push({
+          name: item.name,
+          path: item.path,
+          size: item.size,
+          sha: item.sha,
+          url: urls.jsdelivr,
+          rawUrl: urls.raw,
+        });
+      }
     }
   }
 
-  // Populate lightweight album thumbnails (up to 4 images per folder)
+  // Populate lightweight album thumbnails (up to 4 images per album)
   await Promise.all(
     folders.map(async (folder) => {
       try {
@@ -104,7 +110,7 @@ async function listDirectory(env, repoPath) {
     })
   );
 
-  return { exists: true, folders, images };
+  return { exists: true, folders, images, allFiles };
 }
 
 async function putFile(env, repoPath, base64Content, commitMessage) {
@@ -116,6 +122,14 @@ async function putFile(env, repoPath, base64Content, commitMessage) {
   });
   if (!res.ok) throw new Error(`GitHub write failed (${res.status}): ${await res.text()}`);
   return res.json();
+}
+
+async function getFileSha(env, repoPath) {
+  const url = `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}/contents/${repoPath}?ref=${env.GITHUB_BRANCH}`;
+  const res = await fetch(url, { headers: ghHeaders(env) });
+  if (!res.ok) return null;
+  const data = await res.json();
+  return data.sha || null;
 }
 
 async function deleteFile(env, repoPath, sha, commitMessage) {
@@ -137,40 +151,46 @@ export default {
     const baseDir = sanitizeSegment(env.BASE_UPLOAD_DIR || "image-vault");
 
     try {
+      // GET /api/list?creator=Dora&id=LEGOOW&folder=albumName
       if (url.pathname === "/api/list" && request.method === "GET") {
         const creator = sanitizeSegment(url.searchParams.get("creator"));
         const id = sanitizeSegment(url.searchParams.get("id")).toUpperCase();
-        const subFolder = sanitizePath(url.searchParams.get("folder") || "");
+        const album = sanitizeSegment(url.searchParams.get("folder") || "");
         if (!creator || id.length !== 6) {
           return json({ error: "Valid creator name and 6-character Joyland ID are required." }, 400);
         }
         const rootPath = `${baseDir}/${creator}_${id}`;
-        const targetPath = subFolder ? `${rootPath}/${subFolder}` : rootPath;
+        const targetPath = album ? `${rootPath}/${album}` : rootPath;
         const data = await listDirectory(env, targetPath);
-        return json({ root: rootPath, currentFolder: subFolder, ...data });
+        return json({ root: rootPath, currentFolder: album, folders: data.folders, images: data.images });
       }
 
+      // POST /api/folder (Top-level albums only — nested albums blocked)
       if (url.pathname === "/api/folder" && request.method === "POST") {
         const body = await request.json();
         const creator = sanitizeSegment(body.creator);
         const id = sanitizeSegment(body.id).toUpperCase();
-        const parentFolder = sanitizePath(body.parentFolder || "");
+        const parentFolder = sanitizeSegment(body.parentFolder || "");
         const newFolder = sanitizeSegment(body.folderName);
+
+        if (parentFolder) {
+          return json({ error: "Cannot create an album inside another album." }, 400);
+        }
         if (!creator || id.length !== 6 || !newFolder) {
           return json({ error: "Creator, 6-char ID, and album name are required." }, 400);
         }
-        const folderPath = [baseDir, `${creator}_${id}`, parentFolder, newFolder].filter(Boolean).join("/");
+
+        const folderPath = `${baseDir}/${creator}_${id}/${newFolder}`;
         const gitkeepPath = `${folderPath}/.gitkeep`;
-        const checkUrl = `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}/contents/${gitkeepPath}?ref=${env.GITHUB_BRANCH}`;
-        const existsRes = await fetch(checkUrl, { headers: ghHeaders(env) });
-        if (!existsRes.ok) {
+        const existingSha = await getFileSha(env, gitkeepPath);
+        if (!existingSha) {
           await putFile(env, gitkeepPath, btoa(""), `[DoraTools] Create album ${folderPath}`);
         }
         return json({
           success: true,
           folder: {
             name: newFolder,
-            relativePath: [parentFolder, newFolder].filter(Boolean).join("/"),
+            relativePath: newFolder,
             path: folderPath,
             coverUrl: null,
             previewUrls: [],
@@ -178,13 +198,13 @@ export default {
         });
       }
 
+      // POST /api/upload (Root uploads blocked — album required)
       if (url.pathname === "/api/upload" && request.method === "POST") {
         const body = await request.json();
         const creator = sanitizeSegment(body.creator);
         const id = sanitizeSegment(body.id).toUpperCase();
-        const subFolder = sanitizePath(body.folder || "");
-        // Root uploads are explicitly blocked
-        if (!subFolder) {
+        const album = sanitizeSegment((body.folder || "").split("/")[0]);
+        if (!album) {
           return json({ error: "Uploads must be saved inside an album folder, not root." }, 400);
         }
         const fileNameRaw = (body.fileName || "image.png").replace(/[^a-zA-Z0-9._-]/g, "_");
@@ -196,7 +216,7 @@ export default {
         const baseName = dotIdx > 0 ? fileNameRaw.slice(0, dotIdx) : fileNameRaw;
         const ext = dotIdx > 0 ? fileNameRaw.slice(dotIdx).toLowerCase() : ".png";
         const uniqueName = `${baseName}_${Date.now().toString(36)}${ext}`;
-        const repoPath = `${baseDir}/${creator}_${id}/${subFolder}/${uniqueName}`;
+        const repoPath = `${baseDir}/${creator}_${id}/${album}/${uniqueName}`;
         const result = await putFile(env, repoPath, base64Content, `[DoraTools] Upload ${uniqueName}`);
         const urls = buildCdnUrls(env, repoPath);
 
@@ -213,15 +233,40 @@ export default {
         });
       }
 
+      // POST /api/delete (Deletes a single image, preserving dots in filename)
       if (url.pathname === "/api/delete" && request.method === "POST") {
         const body = await request.json();
-        const repoPath = sanitizePath(body.path || "");
-        const sha = (body.sha || "").trim();
-        if (!repoPath || !sha) {
-          return json({ error: "File path and sha are required to delete." }, 400);
+        const repoPath = sanitizeRepoFilePath(body.path || "");
+        if (!repoPath) {
+          return json({ error: "Valid file path is required to delete." }, 400);
+        }
+        const sha = (body.sha || "").trim() || (await getFileSha(env, repoPath));
+        if (!sha) {
+          return json({ error: `File not found on GitHub: ${repoPath}` }, 404);
         }
         await deleteFile(env, repoPath, sha, `[DoraTools] Delete ${repoPath}`);
         return json({ success: true });
+      }
+
+      // POST /api/delete-album (Deletes all files inside an album folder)
+      if (url.pathname === "/api/delete-album" && request.method === "POST") {
+        const body = await request.json();
+        const creator = sanitizeSegment(body.creator);
+        const id = sanitizeSegment(body.id).toUpperCase();
+        const album = sanitizeSegment(body.album || "");
+        if (!creator || id.length !== 6 || !album) {
+          return json({ error: "Creator, 6-char ID, and album name are required." }, 400);
+        }
+        const albumPath = `${baseDir}/${creator}_${id}/${album}`;
+        const data = await listDirectory(env, albumPath);
+        if (!data.exists) {
+          return json({ error: "Album not found." }, 404);
+        }
+        // Delete sequentially to avoid GitHub API branch ref conflicts
+        for (const file of data.allFiles) {
+          await deleteFile(env, file.path, file.sha, `[DoraTools] Delete album ${album}`);
+        }
+        return json({ success: true, deletedCount: data.allFiles.length });
       }
 
       return json({ error: "Not found" }, 404);
