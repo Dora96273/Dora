@@ -1,0 +1,12 @@
+{
+  "name": "doratools-image-vault",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-28",
+  "workers_dev": true,
+  "vars": {
+    "GITHUB_OWNER": "Dora96273",
+    "GITHUB_REPO": "Dora",
+    "GITHUB_BRANCH": "main",
+    "BASE_UPLOAD_DIR": "image-vault"
+  }
+}
